@@ -1,0 +1,52 @@
+name: Pilot trusted validation
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: Full candidate commit SHA
+        required: true
+        type: string
+      node_image:
+        description: Independently verified official Node image pinned by SHA256 digest
+        required: true
+        type: string
+permissions: {}
+jobs:
+  validate:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      CANDIDATE: ${{ inputs.candidate_sha }}
+      NODE_IMAGE: ${{ inputs.node_image }}
+      BASE: ${{ github.sha }}
+    steps:
+      - name: Verify scope and extract trusted tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$CANDIDATE" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$NODE_IMAGE" =~ ^docker\.io/library/node@sha256:[a-f0-9]{64}$ ]]
+          git init "$RUNNER_TEMP/pilot-repo"
+          cd "$RUNNER_TEMP/pilot-repo"
+          git remote add origin https://github.com/alexabeles-tech/ai-development-pilot.git
+          git fetch --no-tags origin "$BASE" "$CANDIDATE"
+          git merge-base --is-ancestor "$BASE" "$CANDIDATE"
+          [[ "$(git diff --name-only "$BASE" "$CANDIDATE")" == "src/greeting.mjs" ]]
+          [[ "$(git ls-tree "$CANDIDATE" -- src/greeting.mjs | cut -d' ' -f1)" == "100644" ]]
+          mkdir -p "$RUNNER_TEMP/pilot-input/src" "$RUNNER_TEMP/pilot-input/tests/acceptance"
+          git show "$BASE:tests/acceptance/greeting.test.mjs" > "$RUNNER_TEMP/pilot-input/tests/acceptance/greeting.test.mjs"
+          git show "$CANDIDATE:src/greeting.mjs" > "$RUNNER_TEMP/pilot-input/src/greeting.mjs"
+          chmod -R a+rX "$RUNNER_TEMP/pilot-input"
+          printf 'Trusted base: %s\nCandidate: %s\n' "$BASE" "$CANDIDATE"
+      - name: Run isolated acceptance tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker pull "$NODE_IMAGE"
+          timeout 60s docker run --rm --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges --user 65534:65534 \
+            --memory 256m --cpus 1 --pids-limit 64 \
+            --mount "type=bind,source=$RUNNER_TEMP/pilot-input,target=/pilot,readonly" \
+            --workdir /pilot --entrypoint node "$NODE_IMAGE" \
+            --test tests/acceptance/greeting.test.mjs
