@@ -1,10 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawn } from 'node:child_process';
 
 const candidateRoot = path.resolve(process.argv[2] ?? '');
 const candidateFile = path.join(candidateRoot, 'src', 'greeting.mjs');
+const runnerFile = fileURLToPath(import.meta.url);
 const cases = [
   { id: 'alex', value: 'Alex', expected: { ok: true, value: 'Hello, Alex!' } },
   { id: 'ada', value: 'Ada Lovelace', expected: { ok: true, value: 'Hello, Ada Lovelace!' } },
@@ -30,7 +31,7 @@ function assertCandidateFile() {
 }
 
 async function runChild() {
-  const child = spawn(process.execPath, [new URL(import.meta.url), '--child', candidateFile], {
+  const child = spawn(process.execPath, [runnerFile, '--child', candidateFile], {
     cwd: '/tmp',
     env: { PATH: process.env.PATH ?? '/usr/bin:/bin', NODE_OPTIONS: '' },
     stdio: ['pipe', 'pipe', 'pipe']
