@@ -10,6 +10,8 @@ permissions:
 
 env:
   NODE_IMAGE: docker.io/library/node@sha256:7d44e1134e45410e9d513b5b0ca605e0d5b2140eee40fcf77e85f3dded87e4ce
+  NODE_REPOSITORY: docker.io/library/node
+  NODE_DIGEST: sha256:7d44e1134e45410e9d513b5b0ca605e0d5b2140eee40fcf77e85f3dded87e4ce
 
 jobs:
   validate:
@@ -17,14 +19,26 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
-      BASE_SHA: ${{ github.event.pull_request.base.sha }}
-      CANDIDATE_SHA: ${{ github.event.pull_request.head.sha }}
+      BASE_SHA: \${{ github.event.pull_request.base.sha }}
+      CANDIDATE_SHA: \${{ github.event.pull_request.head.sha }}
+      TARGET_BRANCH: \${{ github.event.pull_request.base.ref }}
+      TARGET_REPOSITORY: \${{ github.event.pull_request.base.repo.full_name }}
+      HEAD_REPOSITORY: \${{ github.event.pull_request.head.repo.full_name }}
+      TRUSTED_REPOSITORY: \${{ github.repository }}
     steps:
+      - name: Reject unsupported pull-request context
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$TARGET_BRANCH" = "main" || { echo "unsupported target branch" >&2; exit 1; }
+          test "$TARGET_REPOSITORY" = "$TRUSTED_REPOSITORY" || { echo "unexpected base repository" >&2; exit 1; }
+          test "$HEAD_REPOSITORY" = "$TRUSTED_REPOSITORY" || { echo "fork pull requests are not eligible" >&2; exit 1; }
+
       - name: Check out trusted baseline
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          repository: ${{ github.repository }}
-          ref: ${{ env.BASE_SHA }}
+          repository: \${{ github.repository }}
+          ref: \${{ env.BASE_SHA }}
           path: trusted
           fetch-depth: 1
           persist-credentials: false
@@ -32,8 +46,8 @@ jobs:
       - name: Check out candidate commit
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          repository: ${{ github.event.pull_request.head.repo.full_name }}
-          ref: ${{ env.CANDIDATE_SHA }}
+          repository: \${{ github.event.pull_request.head.repo.full_name }}
+          ref: \${{ env.CANDIDATE_SHA }}
           path: candidate
           fetch-depth: 0
           persist-credentials: false
@@ -44,23 +58,31 @@ jobs:
           set -euo pipefail
           test "$(git -C trusted rev-parse HEAD)" = "$BASE_SHA"
           test "$(git -C candidate rev-parse HEAD)" = "$CANDIDATE_SHA"
-          git -C candidate remote add trusted-base "https://github.com/${{ github.repository }}.git"
+          git -C candidate remote add trusted-base "https://github.com/\${{ github.repository }}.git"
           git -C candidate fetch --no-tags --depth=1 trusted-base "$BASE_SHA"
           git -C candidate merge-base --is-ancestor "$BASE_SHA" "$CANDIDATE_SHA"
-          changed="$(git -C candidate diff --name-only "$BASE_SHA" "$CANDIDATE_SHA")"
-          test "$changed" = "src/greeting.mjs"
+          changed_status="$(git -C candidate diff --no-ext-diff --no-renames --name-status "$BASE_SHA" "$CANDIDATE_SHA")"
+          test "$changed_status" = $'M\tsrc/greeting.mjs'
           test "$(git -C candidate ls-tree "$CANDIDATE_SHA" -- src/greeting.mjs | awk '{print $1}')" = "100644"
           test -f trusted/tests/acceptance/runner.mjs
           test -f trusted/tests/acceptance/greeting.test.mjs
           sha256sum trusted/tests/acceptance/runner.mjs trusted/tests/acceptance/greeting.test.mjs
-          printf 'trusted_base_sha=%s\ncandidate_sha=%s\nchanged_files=%s\n' "$BASE_SHA" "$CANDIDATE_SHA" "$changed"
+          printf 'trusted_base_sha=%s\ncandidate_sha=%s\nchanged_status=%s\n' "$BASE_SHA" "$CANDIDATE_SHA" "$changed_status"
 
-      - name: Verify immutable runtime image
+      - name: Verify immutable official Node runtime
         shell: bash
         run: |
           set -euo pipefail
+          test "\${NODE_IMAGE%%@*}" = "$NODE_REPOSITORY"
+          test "\${NODE_IMAGE#*@}" = "$NODE_DIGEST"
           docker pull "$NODE_IMAGE"
-          docker image inspect "$NODE_IMAGE" --format '{{range .RepoDigests}}{{println .}}{{end}}' | grep -Fx "$NODE_IMAGE"
+          refs="$(docker image inspect "$NODE_IMAGE" --format '{{range .RepoDigests}}{{println .}}{{end}}')"
+          matched=0
+          while IFS= read -r ref; do
+            if test "\${ref#*@}" = "$NODE_DIGEST"; then matched=1; fi
+          done <<< "$refs"
+          test "$matched" -eq 1
+          docker run --rm --network none --entrypoint node "$NODE_IMAGE" --disable-sigusr1 --version
 
       - name: Run protected acceptance evaluator
         shell: bash
@@ -72,4 +94,4 @@ jobs:
             --mount "type=bind,source=$GITHUB_WORKSPACE/trusted,target=/trusted,readonly" \
             --mount "type=bind,source=$GITHUB_WORKSPACE/candidate,target=/candidate,readonly" \
             --workdir /trusted --entrypoint node "$NODE_IMAGE" \
-            /trusted/tests/acceptance/runner.mjs /candidate
+            --disable-sigusr1 /trusted/tests/acceptance/runner.mjs /candidate
