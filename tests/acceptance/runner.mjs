@@ -6,11 +6,12 @@ import { spawn } from 'node:child_process';
 const candidateRoot = path.resolve(process.argv[2] ?? '');
 const candidateFile = path.join(candidateRoot, 'src', 'greeting.mjs');
 const runnerFile = fileURLToPath(import.meta.url);
-const cases = [
+const baseCases = [
   { id: 'alex', value: 'Alex', expected: { ok: true, value: 'Hello, Alex!' } },
   { id: 'ada', value: 'Ada Lovelace', expected: { ok: true, value: 'Hello, Ada Lovelace!' } },
   { id: 'jose', value: 'José', expected: { ok: true, value: 'Hello, José!' } },
   { id: 'empty', value: '', expected: { ok: false } },
+  { id: 'undefined', value: undefined, expected: { ok: false } },
   { id: 'null', value: null, expected: { ok: false } },
   { id: 'number', value: 42, expected: { ok: false } },
   { id: 'object', value: {}, expected: { ok: false } },
@@ -18,27 +19,45 @@ const cases = [
   { id: 'boolean', value: true, expected: { ok: false } }
 ];
 
-function fail(message) {
-  console.error(message);
-  process.exitCode = 1;
+function nextSeededValue(state) {
+  return (state * 1664525 + 1013904223) >>> 0;
 }
 
+function randomizedValidCases() {
+  let state = 0x51a7e1;
+  const alphabet = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_';
+  return Array.from({ length: 24 }, (_, index) => {
+    let name = '';
+    for (let position = 0; position < 12; position += 1) {
+      state = nextSeededValue(state);
+      name += alphabet[state % alphabet.length];
+    }
+    const value = 'User-' + index + '-' + name;
+    return { id: 'random-' + index, value, expected: { ok: true, value: 'Hello, ' + value + '!' } };
+  });
+}
+
+const cases = [...baseCases, ...randomizedValidCases()];
+const expectedIds = new Set(cases.map((item) => item.id));
+
 function assertCandidateFile() {
-  if (!candidateRoot || candidateRoot === path.parse(candidateRoot).root) fail('invalid candidate root');
-  if (!fs.existsSync(candidateFile) || !fs.lstatSync(candidateFile).isFile() || fs.lstatSync(candidateFile).isSymbolicLink()) {
-    fail('candidate source must be a regular file');
-  }
+  if (!candidateRoot || candidateRoot === path.parse(candidateRoot).root) return 'invalid candidate root';
+  if (!fs.existsSync(candidateFile)) return 'candidate source is missing';
+  const stat = fs.lstatSync(candidateFile);
+  if (!stat.isFile() || stat.isSymbolicLink()) return 'candidate source must be a regular file';
+  return null;
 }
 
 async function runChild() {
-  const child = spawn(process.execPath, [runnerFile, '--child', candidateFile], {
+  const child = spawn(process.execPath, ['--disable-sigusr1', runnerFile, '--child', candidateFile], {
     cwd: '/tmp',
     env: { PATH: process.env.PATH ?? '/usr/bin:/bin', NODE_OPTIONS: '' },
     stdio: ['pipe', 'pipe', 'pipe']
   });
   const responses = new Map();
   let output = '';
-  let errorOutput = '';
+  let protocolFailure = null;
+  let stderrSeen = false;
   let settled = false;
   const timeout = setTimeout(() => {
     if (!settled) child.kill('SIGKILL');
@@ -51,33 +70,49 @@ async function runChild() {
     output = lines.pop() ?? '';
     for (const line of lines) {
       if (!line.trim()) continue;
+      let value;
       try {
-        const value = JSON.parse(line);
-        if (typeof value.id === 'string') responses.set(value.id, value);
+        value = JSON.parse(line);
       } catch {
-        errorOutput += 'malformed child response;';
+        protocolFailure ??= 'malformed child response';
+        continue;
       }
+      if (!value || typeof value !== 'object' || typeof value.id !== 'string') {
+        protocolFailure ??= 'response missing string identifier';
+        continue;
+      }
+      if (!expectedIds.has(value.id)) {
+        protocolFailure ??= 'unexpected response identifier';
+        continue;
+      }
+      if (responses.has(value.id)) {
+        protocolFailure ??= 'duplicate response identifier';
+        continue;
+      }
+      responses.set(value.id, value);
     }
   });
-  child.stderr.on('data', (chunk) => { errorOutput += String(chunk).slice(0, 400); });
+  child.stderr.on('data', () => { stderrSeen = true; });
   const closed = new Promise((resolve) => child.on('close', (code, signal) => resolve({ code, signal })));
   for (const item of cases) child.stdin.write(JSON.stringify({ id: item.id, value: item.value }) + '\n');
   child.stdin.end();
   const result = await closed;
   settled = true;
   clearTimeout(timeout);
-  if (result.code !== 0 || result.signal || responses.size !== cases.length || errorOutput) {
-    fail('candidate child did not complete the trusted protocol');
-    return;
-  }
+  if (output.trim()) protocolFailure ??= 'unterminated child response';
+  if (result.code !== 0 || result.signal) return 'candidate child did not complete the trusted protocol';
+  if (protocolFailure) return protocolFailure;
+  if (stderrSeen) return 'candidate child produced stderr';
+  if (responses.size !== cases.length) return 'missing response identifier';
   for (const item of cases) {
     const actual = responses.get(item.id);
     if (item.expected.ok) {
-      if (actual?.ok !== true || actual.value !== item.expected.value) fail(`incorrect result for ${item.id}`);
+      if (actual?.ok !== true || actual.value !== item.expected.value) return 'incorrect result for ' + item.id;
     } else if (actual?.ok !== false) {
-      fail(`invalid input accepted for ${item.id}`);
+      return 'invalid input accepted for ' + item.id;
     }
   }
+  return null;
 }
 
 async function childMain() {
@@ -107,7 +142,17 @@ async function childMain() {
 if (process.argv[2] === '--child') {
   await childMain();
 } else {
-  assertCandidateFile();
-  await runChild();
-  if (process.exitCode !== 1) console.log('trusted acceptance: PASS');
+  const fileFailure = assertCandidateFile();
+  if (fileFailure) {
+    console.error(fileFailure);
+    process.exitCode = 1;
+  } else {
+    const failure = await runChild();
+    if (failure) {
+      console.error(failure);
+      process.exitCode = 1;
+    } else {
+      console.log('trusted acceptance: PASS');
+    }
+  }
 }
