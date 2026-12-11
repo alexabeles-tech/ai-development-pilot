@@ -1,4 +1,6 @@
 export function greet(name) {
-  throw new Error('Not implemented');
+  if (typeof name !== 'string' || name.length === 0) {
+    throw new TypeError('Expected a non-empty string');
+  }
+  return `Hello, ${name}!`;
 }
-
