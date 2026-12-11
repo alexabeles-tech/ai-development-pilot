@@ -1,0 +1,2 @@
+# Pilot 1 baseline
+Implementation: greet(name) returns `Hello, <name>!` for non-empty strings and rejects empty/nonstring input. Only src/greeting.mjs may change. One implementation PR, independent Codex review of exact head SHA, trusted scope check, isolated acceptance tests, founder approval. No automated corrections or merge. Before agent dispatch: verify branch ruleset and check association with candidate SHA, restrict integrations, verify runtime isolation and image provenance. No Swimber IP. This bootstrap is proposed, not an operational automation system.
